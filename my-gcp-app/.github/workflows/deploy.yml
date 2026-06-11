@@ -1,0 +1,77 @@
+name: Production Serverless Next.js Deployment to GCP
+
+on:
+  push:
+    branches:
+      - main
+
+env:
+  PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
+  REGION: us-central1
+  GAR_REPO: nextjs-repo
+  GCS_BUCKET: ${{ secrets.GCP_PROJECT_ID }}-nextjs-static-assets
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+    - name: Checkout Code
+      uses: actions/checkout@v4
+
+    - name: Google Auth
+      uses: google-github-actions/auth@v2
+      with:
+        credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+    - name: Set up Cloud SDK
+      uses: google-github-actions/setup-gcloud@v2
+
+    - name: Configure Docker for GAR
+      run: gcloud auth configure-docker ${{ env.REGION }}-docker.pkg.dev --quiet
+
+    - name: Setup Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: 18
+        cache: 'npm'
+
+    - name: Install & Build Application
+      run: |
+        npm ci
+        npm run build
+
+    # Static Assets directly sync to GCS Bucket
+    - name: Upload Static Assets to Google Cloud Storage
+      run: |
+        gsutil -m rsync -r .next/static gs://${{ env.GCS_BUCKET }}/_next/static
+        if [ -d "public" ]; then
+          gsutil -m rsync -r public gs://${{ env.GCS_BUCKET }}/public
+        fi
+
+    # Build and Push Container Images to Artifact Registry
+    - name: Build & Push Main App Image
+      run: |
+        docker build -t ${{ env.REGION }}-docker.pkg.dev/${{ env.PROJECT_ID }}/${{ env.GAR_REPO }}/ssr-server:latest .
+        docker push ${{ env.REGION }}-docker.pkg.dev/${{ env.PROJECT_ID }}/${{ env.GAR_REPO }}/ssr-server:latest
+
+    - name: Build & Push Image Optimizer Image
+      run: |
+        docker build -t ${{ env.REGION }}-docker.pkg.dev/${{ env.PROJECT_ID }}/${{ env.GAR_REPO }}/image-optimizer:latest ./image-optimizer
+        docker push ${{ env.REGION }}-docker.pkg.dev/${{ env.PROJECT_ID }}/${{ env.GAR_REPO }}/image-optimizer:latest
+
+    # Zero-Downtime Serverless Cloud Run Deployment
+    - name: Deploy Main SSR Server to Cloud Run
+      run: |
+        gcloud run deploy nextjs-ssr-server \
+          --image=${{ env.REGION }}-docker.pkg.dev/${{ env.PROJECT_ID }}/${{ env.GAR_REPO }}/ssr-server:latest \
+          --region=${{ env.REGION }} \
+          --platform=managed \
+          --quiet
+
+    - name: Deploy Image Optimizer to Cloud Run
+      run: |
+        gcloud run deploy nextjs-image-optimizer \
+          --image=${{ env.REGION }}-docker.pkg.dev/${{ env.PROJECT_ID }}/${{ env.GAR_REPO }}/image-optimizer:latest \
+          --region=${{ env.REGION }} \
+          --platform=managed \
+          --quiet
